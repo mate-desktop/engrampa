@@ -617,74 +617,125 @@ fr_process_get_charset (FrProcess *process)
 	return charset;
 }
 
+static gint
+compare_strings (gconstpointer a,
+		 gconstpointer b)
+{
+	return g_strcmp0 (*(const char **) a, *(const char **) b);
+}
+
+
+/* An archive split into volumes is created as "name.7z.001",
+ * "name.7z.002", ... or "name.part1.rar", "name.part2.rar", ... instead
+ * of the single file "name.7z" or "name.rar".  When the command is
+ * 'mv -f SOURCE DESTINATION' and SOURCE does not exist, return the
+ * arguments of a 'mv' that moves all the volumes of SOURCE to the folder
+ * of DESTINATION, or NULL if no volumes are found. */
+static GPtrArray *
+get_volumes_move_args (GList *args)
+{
+	const char *source;
+	const char *destination;
+	char       *source_dir;
+	char       *source_name;
+	char       *prefix;
+	const char *suffix;
+	GPtrArray  *volumes;
+	GPtrArray  *move_args = NULL;
+	GDir       *dir;
+	const char *name;
+	guint       i;
+
+	if ((g_list_length (args) != 4)
+	    || (g_strcmp0 (g_list_nth_data (args, 0), "mv") != 0)
+	    || (g_strcmp0 (g_list_nth_data (args, 1), "-f") != 0))
+		return NULL;
+
+	source = g_list_nth_data (args, 2);
+	destination = g_list_nth_data (args, 3);
+
+	if (g_file_test (source, G_FILE_TEST_EXISTS)
+	    || g_file_test (source, G_FILE_TEST_IS_SYMLINK)
+	    || g_file_test (destination, G_FILE_TEST_IS_DIR))
+		return NULL;
+
+	source_name = g_path_get_basename (source);
+	if (g_str_has_suffix (source_name, ".7z")) {
+		prefix = g_strconcat (source_name, ".", NULL);
+		suffix = NULL;
+	}
+	else if (g_str_has_suffix (source_name, ".rar")) {
+		source_name[strlen (source_name) - strlen (".rar")] = '\0';
+		prefix = g_strconcat (source_name, ".part", NULL);
+		suffix = ".rar";
+	}
+	else {
+		g_free (source_name);
+		return NULL;
+	}
+	g_free (source_name);
+
+	source_dir = g_path_get_dirname (source);
+	volumes = g_ptr_array_new_with_free_func (g_free);
+
+	dir = g_dir_open (source_dir, 0, NULL);
+	if (dir != NULL) {
+		while ((name = g_dir_read_name (dir)) != NULL) {
+			if (! g_str_has_prefix (name, prefix))
+				continue;
+			if ((suffix != NULL) && ! g_str_has_suffix (name, suffix))
+				continue;
+			g_ptr_array_add (volumes, g_build_filename (source_dir, name, NULL));
+		}
+		g_dir_close (dir);
+	}
+
+	if (volumes->len > 0) {
+		g_ptr_array_sort (volumes, compare_strings);
+
+		move_args = g_ptr_array_new_with_free_func (g_free);
+		g_ptr_array_add (move_args, g_strdup ("mv"));
+		g_ptr_array_add (move_args, g_strdup ("-f"));
+		for (i = 0; i < volumes->len; i++)
+			g_ptr_array_add (move_args, g_strdup (g_ptr_array_index (volumes, i)));
+		g_ptr_array_add (move_args, g_path_get_dirname (destination));
+	}
+
+	g_ptr_array_free (volumes, TRUE);
+	g_free (source_dir);
+	g_free (prefix);
+
+	return move_args;
+}
+
+
 static void
 start_current_command (FrProcess *process)
 {
 	FrCommandInfo  *info;
 	GList          *scan;
+	GPtrArray      *volumes_move_args;
 	char          **argv;
 	int             out_fd, err_fd;
 	int             i = 0;
-	GString        *commandline = g_string_new ("");
-	gboolean        fixname = FALSE;
 
 	debug (DEBUG_INFO, "%d/%d) ", process->priv->current_command, process->priv->n_comm);
 
 	info = g_ptr_array_index (process->priv->comm, process->priv->current_command);
 
-	argv = g_new (char *, g_list_length (info->args) + 1);
+	/* The arguments are passed to g_spawn without a shell, so file names
+	 * coming from an archive are never interpreted. */
 
-	for (scan = info->args; scan; scan = scan->next) {
-		argv[i++] = scan->data;
-
-		if (g_str_has_prefix (commandline->str, "mv")) {
-
-			if ((i == 3) && (!g_file_test (argv[2], G_FILE_TEST_EXISTS)) && (!fixname)) {
-				char rarfile[strlen (argv[2]) + 7];
-
-				g_strlcpy (rarfile, argv[2], sizeof (rarfile));
-				rarfile[strlen (rarfile) - 3] = 0;
-				g_strlcat (rarfile, "part1.rar", sizeof (rarfile));
-
-				if (g_str_has_suffix (argv[2], ".7z")) {
-					g_string_append (commandline, " ");
-
-					gchar *tempstr = g_shell_quote (argv[2]);
-					g_string_append (commandline, tempstr);
-					g_free (tempstr);
-
-					g_string_append (commandline, ".*");
-					fixname = TRUE;
-				}
-				else if (g_str_has_suffix (argv[2], ".rar")) {
-					rarfile[strlen(rarfile) - 5] = 0;
-					g_string_append (commandline, " ");
-
-					gchar *tempstr = g_shell_quote (rarfile);
-					g_string_append (commandline, tempstr);
-					g_free (tempstr);
-
-					g_string_append (commandline, "*.rar");
-					fixname = TRUE;
-				}
-			}
-			else if ((i == 4) && (fixname)) {
-				g_string_append (commandline, " \"$(dirname ");
-
-				gchar *tempstr = g_shell_quote (argv[3]);
-				g_string_append (commandline, tempstr);
-				g_free (tempstr);
-
-				g_string_append (commandline, ")\"");
-			}
-			else {
-				g_string_append (commandline, " ");
-				g_string_append (commandline, argv[(i - 1)]);
-			}
-		}
-		else if (g_str_has_prefix (argv[0], "mv")) {
-			g_string_append (commandline, "mv");
-		}
+	volumes_move_args = get_volumes_move_args (info->args);
+	if (volumes_move_args != NULL) {
+		argv = g_new (char *, volumes_move_args->len + 1);
+		for (i = 0; i < (int) volumes_move_args->len; i++)
+			argv[i] = g_ptr_array_index (volumes_move_args, i);
+	}
+	else {
+		argv = g_new (char *, g_list_length (info->args) + 1);
+		for (scan = info->args; scan; scan = scan->next)
+			argv[i++] = scan->data;
 	}
 
 	argv[i] = NULL;
@@ -709,9 +760,6 @@ start_current_command (FrProcess *process)
 	}
 #endif
 
-	if ((fixname) && (system (commandline->str) != 0))
-		g_warning ("The files could not be move: %s\n", commandline->str);
-
 	if (info->begin_func != NULL)
 		(*info->begin_func) (info->begin_data);
 
@@ -734,13 +782,15 @@ start_current_command (FrProcess *process)
 			       fr_process_signals[DONE],
 			       0,
 			       &process->error);
-		g_string_free (commandline, TRUE);
 		g_free (argv);
+		if (volumes_move_args != NULL)
+			g_ptr_array_free (volumes_move_args, TRUE);
 		return;
 	}
 
-	g_string_free (commandline, TRUE);
 	g_free (argv);
+	if (volumes_move_args != NULL)
+		g_ptr_array_free (volumes_move_args, TRUE);
 
 	fr_channel_data_set_fd (&process->out, out_fd, fr_process_get_charset (process));
 	fr_channel_data_set_fd (&process->err, err_fd, fr_process_get_charset (process));
