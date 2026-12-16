@@ -512,7 +512,7 @@ get_file_extension (const char *filename)
 	int         len;
 	int         p;
 	const char *ext;
-	const char *tar_exts[] = {".7z", ".br", ".bz", ".bz2", ".gz", ".lrz", ".lz", ".lzma", ".lzo", ".xz", ".Z", ".xst", NULL};
+	const char *tar_exts[] = {".7z", ".br", ".bz", ".bz2", ".gz", ".lrz", ".lz", ".lzma", ".lzo", ".xz", ".Z", ".zst", NULL};
 
 	if (filename == NULL)
 		return NULL;
